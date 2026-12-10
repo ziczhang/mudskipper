@@ -16,6 +16,14 @@ use fnv::FnvHashMap;
 use indicatif::ProgressBar;
 use linecount::count_lines;
 
+struct ExonRecord {
+    seqname: String,
+    start: i32,
+    end: i32,
+    strand: Strand,
+    exon_number: Option<i32>,
+}
+
 pub fn read(ann_file_adr: &String) -> Result<gff::Reader<File>, Box<dyn Error>> {
     let ann_file_adr_split: Vec<&str> = ann_file_adr.split('.').collect();
     let file_type: &str = ann_file_adr_split.last().copied().unwrap_or("default string");
@@ -144,10 +152,10 @@ pub fn build_tree(
     out_index_dir: Option<String>,
 ) -> Result<FnvHashMap<String, COITree<ExonNode, u32>>, Box<dyn Error>> {
     let mut nodes = FnvHashMap::<String, Vec<IntervalNode<ExonNode, u32>>>::default();
+    let mut transcript_exons = HashMap::<String, Vec<ExonRecord>>::new();
     let a = Instant::now();
     let reader = read(ann_file_adr);
     let mut tid: i32 = 0;
-    let mut tpos: i32 = 0;
 
     // let gtf_records_count = read(ann_file_adr).expect("Error reading file.")
     //                                          .records().count();
@@ -159,15 +167,10 @@ pub fn build_tree(
         let features = rec.attributes();
         let tname_key: String = "transcript_id".to_string();
         if rec.feature_type() == "exon" && features.contains_key(&tname_key) {
-            if (features.contains_key("exon_number") && features["exon_number"] == "1") || (features.contains_key("exon") && features["exon"] == "1")
-            {
-                tpos = 0;
-            }
             let seqname = rec.seqname().to_string();
             // log::debug!("{:?}\t{:?}", rec.feature_type(), seqname);
             let exon_start = (*rec.start() - 1) as i32;
             let exon_end = (*rec.end() - 1) as i32;
-            let exon_len = exon_end - exon_start + 1;
             let exon_strand = rec.strand(); //.unwrap();
             let exon_strand = match exon_strand {
                 Some(strand) => strand,
@@ -182,35 +185,67 @@ pub fn build_tree(
                 if !transcripts_map.contains_key(tname) {
                     transcripts_map.insert(tname.to_string(), tid);
                     transcripts.push(tname.to_string());
-                    txp_lengths.push(exon_len);
+                    txp_lengths.push(0);
                     tid += 1;
-                } else {
-                    let _tid = transcripts_map[tname] as usize;
-                    txp_lengths[_tid] += exon_len;
                 }
-            } else {
             }
-            let exon: ExonNode = ExonNode {
+
+            let exon_number = if features.contains_key("exon_number") {
+                features["exon_number"].parse::<i32>().ok()
+            } else if features.contains_key("exon") {
+                features["exon"].parse::<i32>().ok()
+            } else {
+                None
+            };
+
+            transcript_exons.entry(tname.to_string()).or_default().push(ExonRecord {
+                seqname,
                 start: exon_start,
                 end: exon_end,
-                tid: transcripts_map[tname],
-                tpos_start: tpos,
                 strand: exon_strand,
-            };
-            let node_arr = if let Some(node_arr) = nodes.get_mut(&seqname[..]) {
-                node_arr
-            } else {
-                nodes.entry(seqname).or_insert(Vec::new())
-            };
-            node_arr.push(IntervalNode::new(exon_start, exon_end, exon));
-
-            // Update the tpos for the next exon
-            // println!("start:{} end:{} exon_number:{}  tpos:{}",
-            // exon_start, exon_end, features["exon_number"], tpos);
-            tpos += exon_len;
+                exon_number,
+            });
         }
     }
     pb.finish_with_message("finish reading the file");
+
+    for tname in transcripts.iter() {
+        let transcript_tid = transcripts_map[tname];
+        let transcript_exon_vec = transcript_exons.get_mut(tname).expect("transcript name should have exon records");
+
+        if transcript_exon_vec.iter().all(|exon| exon.exon_number.is_some()) {
+            transcript_exon_vec.sort_by_key(|exon| exon.exon_number.unwrap());
+        } else {
+            transcript_exon_vec.sort_by(|a, b| {
+                if a.strand == Strand::Reverse && b.strand == Strand::Reverse {
+                    b.start.cmp(&a.start)
+                } else {
+                    a.start.cmp(&b.start)
+                }
+            });
+        }
+
+        let mut tpos = 0;
+        let transcript_len_index = transcript_tid as usize;
+        txp_lengths[transcript_len_index] = 0;
+        for exon_record in transcript_exon_vec.iter() {
+            let exon_len = exon_record.end - exon_record.start + 1;
+            let exon = ExonNode {
+                start: exon_record.start,
+                end: exon_record.end,
+                tid: transcript_tid,
+                tpos_start: tpos,
+                strand: exon_record.strand,
+            };
+            nodes
+                .entry(exon_record.seqname.to_string())
+                .or_insert(Vec::new())
+                .push(IntervalNode::new(exon_record.start, exon_record.end, exon));
+
+            tpos += exon_len;
+            txp_lengths[transcript_len_index] += exon_len;
+        }
+    }
 
     log::info!("building the tree");
     let mut trees = FnvHashMap::<String, COITree<ExonNode, u32>>::default();

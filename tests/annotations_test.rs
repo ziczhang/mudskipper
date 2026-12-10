@@ -4,6 +4,7 @@
 use mudskipper::annotation;
 
 use std::collections::HashMap;
+use std::io::Write;
 
 #[test]
 fn test_gtf_read() {
@@ -49,4 +50,50 @@ pub fn test_tree() {
         }
     }
     assert_eq!(failed_count, 0, "{} exons are not found in the tree!", failed_count);
+}
+
+#[test]
+pub fn test_interleaved_transcript_exons_have_per_transcript_offsets() {
+    let mut ann_file = tempfile::Builder::new().suffix(".gtf").tempfile().unwrap();
+    writeln!(
+        ann_file,
+        "chr1\ttest\texon\t100\t149\t.\t+\t.\tgene_id \"g1\"; transcript_id \"tx1\"; exon_number \"1\";"
+    )
+    .unwrap();
+    writeln!(
+        ann_file,
+        "chr1\ttest\texon\t1000\t1049\t.\t+\t.\tgene_id \"g2\"; transcript_id \"tx2\"; exon_number \"1\";"
+    )
+    .unwrap();
+    writeln!(
+        ann_file,
+        "chr1\ttest\texon\t200\t249\t.\t+\t.\tgene_id \"g1\"; transcript_id \"tx1\"; exon_number \"2\";"
+    )
+    .unwrap();
+    writeln!(
+        ann_file,
+        "chr1\ttest\texon\t1100\t1149\t.\t+\t.\tgene_id \"g2\"; transcript_id \"tx2\"; exon_number \"2\";"
+    )
+    .unwrap();
+
+    let ann_file_adr = ann_file.path().to_str().unwrap().to_string();
+    let mut transcripts_map: HashMap<String, i32> = HashMap::new();
+    let mut transcripts: Vec<String> = Vec::new();
+    let mut tx_lengths: Vec<i32> = Vec::new();
+
+    let trees = annotation::build_tree(&ann_file_adr, &mut transcripts_map, &mut transcripts, &mut tx_lengths, None).expect("cannot build the tree!");
+
+    assert_eq!(tx_lengths[transcripts_map["tx1"] as usize], 100);
+    assert_eq!(tx_lengths[transcripts_map["tx2"] as usize], 100);
+
+    let chr1_tree = trees.get("chr1").unwrap();
+    let mut observed = Vec::new();
+    chr1_tree.query(99, 248, |node| {
+        if node.metadata.tid == transcripts_map["tx1"] {
+            observed.push((node.metadata.start, node.metadata.end, node.metadata.tpos_start));
+        }
+    });
+    observed.sort();
+
+    assert_eq!(observed, vec![(99, 148, 0), (199, 248, 50)]);
 }

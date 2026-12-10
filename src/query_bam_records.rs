@@ -33,7 +33,6 @@ pub struct BAMQueryRecordReader {
 }
 
 impl BAMQueryRecordReader {
-
     /// Create a new BAMQueryRecordReader that wraps htslib Reader for incremental reading of a BAM / SAM file
     ///
     /// # Arguments
@@ -53,9 +52,11 @@ impl BAMQueryRecordReader {
     /// let reader = BAMQueryRecordReader::new("file.bam", Some(4));
     /// ```
     pub fn new(bam_filename: &String, thread_num: Option<usize>) -> BAMQueryRecordReader {
-       let mut hts_reader = Reader::from_path(bam_filename).unwrap();
+        let mut hts_reader = Reader::from_path(bam_filename).unwrap();
         if let Some(n_threads) = thread_num {
-            hts_reader.set_threads(n_threads).expect(&format!("Failed to set number of threads to {}", n_threads))
+            hts_reader
+                .set_threads(n_threads)
+                .expect(&format!("Failed to set number of threads to {}", n_threads))
         }
         let header = hts_reader.header().to_owned();
 
@@ -230,6 +231,73 @@ impl BAMQueryRecordReader {
     /// ```
 
     fn group_records(&self) -> Result<Vec<BAMQueryRecord>, String> {
+        Ok(self.group_records_by_flags())
+    }
+
+    fn records_equal(a: &Record, b: &Record) -> bool {
+        a.tid() == b.tid() && a.pos() == b.pos() && a.is_reverse() == b.is_reverse() && a.cigar() == b.cigar()
+    }
+
+    fn get_integer_aux(record: &Record, tag: &[u8]) -> Option<i64> {
+        match record.aux(tag) {
+            Ok(Aux::I8(v)) => Some(v as i64),
+            Ok(Aux::U8(v)) => Some(v as i64),
+            Ok(Aux::I16(v)) => Some(v as i64),
+            Ok(Aux::U16(v)) => Some(v as i64),
+            Ok(Aux::I32(v)) => Some(v as i64),
+            Ok(Aux::U32(v)) => Some(v as i64),
+            _ => None,
+        }
+    }
+
+    fn hi_tags_are_compatible(first_record: &Record, second_record: &Record) -> bool {
+        match (
+            BAMQueryRecordReader::get_integer_aux(first_record, b"HI"),
+            BAMQueryRecordReader::get_integer_aux(second_record, b"HI"),
+        ) {
+            (Some(first_hi), Some(second_hi)) => first_hi == second_hi,
+            _ => true,
+        }
+    }
+
+    fn mate_fields_are_compatible(first_record: &Record, second_record: &Record) -> bool {
+        let first_has_mate_fields = first_record.mtid() >= 0 && first_record.mpos() >= 0;
+        let second_has_mate_fields = second_record.mtid() >= 0 && second_record.mpos() >= 0;
+
+        if first_has_mate_fields && (first_record.mtid() != second_record.tid() || first_record.mpos() != second_record.pos()) {
+            return false;
+        }
+        if second_has_mate_fields && (second_record.mtid() != first_record.tid() || second_record.mpos() != first_record.pos()) {
+            return false;
+        }
+        true
+    }
+
+    fn records_are_valid_pair(first_record: &Record, second_record: &Record) -> bool {
+        first_record.is_first_in_template()
+            && second_record.is_last_in_template()
+            && !first_record.is_last_in_template()
+            && !second_record.is_first_in_template()
+            && BAMQueryRecordReader::hi_tags_are_compatible(first_record, second_record)
+            && BAMQueryRecordReader::mate_fields_are_compatible(first_record, second_record)
+    }
+
+    fn add_matching_supplementary_records(
+        &self,
+        record: &Record,
+        record_vec: &mut Vec<Record>,
+        primary_of_supp: &[Record],
+        supp_assigned: &mut [bool],
+    ) {
+        for j in 0..supp_assigned.len() {
+            if !supp_assigned[j] && BAMQueryRecordReader::records_equal(record, &primary_of_supp[j]) {
+                record_vec.push(self.supp_list[j].to_owned());
+                supp_assigned[j] = true;
+            }
+        }
+    }
+
+    fn group_records_by_flags(&self) -> Vec<BAMQueryRecord> {
         let mut record_groups: Vec<BAMQueryRecord> = Vec::new();
 
         // Find the "primary" record of the SA tag, or panic if there is no SA tag in the record
@@ -238,7 +306,6 @@ impl BAMQueryRecordReader {
             if let Ok(Aux::String(sa_tag)) = supp.aux(b"SA") {
                 primary_of_supp.push(self.get_primary_record_of_sa_tag(sa_tag))
             } else {
-                //XXX: Is it really appropriate to panic here, and not return an Error()?
                 panic!(
                     "Error reading SA tag for query {}",
                     String::from_utf8(supp.qname().to_vec()).expect("cannot find the qname!")
@@ -248,57 +315,57 @@ impl BAMQueryRecordReader {
 
         // Keep track if a particular supplementary alignment has been assigned to a primary alignment.
         let mut supp_assigned: Vec<bool> = vec![false; self.supp_list.len()];
-        let mut i = 0;
-        while i < self.record_list.len() {
-            let mut first_vec: Vec<Record> = vec![];
-            let mut second_vec: Vec<Record> = vec![];
-            if !self.record_list[i].is_paired() {
-                first_vec.push(self.record_list[i].to_owned());
-                // Search for possible matching of a supplementary alignment with the alignment in first_vec.
-                for j in 0..supp_assigned.len() {
-                    if !supp_assigned[j] && BAMQueryRecordReader::records_equal(&self.record_list[i], &primary_of_supp[j]) {
-                        first_vec.push(self.supp_list[j].to_owned());
-                        supp_assigned[j] = true;
-                    }
+
+        for record in self.record_list.iter().filter(|record| !record.is_paired()) {
+            let mut first_vec: Vec<Record> = vec![record.to_owned()];
+            self.add_matching_supplementary_records(record, &mut first_vec, &primary_of_supp, &mut supp_assigned);
+            record_groups.push(BAMQueryRecord {
+                is_paired: false,
+                first: first_vec,
+                second: vec![],
+            });
+        }
+
+        let first_mates: Vec<(usize, &Record)> = self
+            .record_list
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.is_paired() && record.is_first_in_template() && !record.is_last_in_template())
+            .collect();
+        let second_mates: Vec<(usize, &Record)> = self
+            .record_list
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.is_paired() && record.is_last_in_template() && !record.is_first_in_template())
+            .collect();
+
+        for (first_index, first_record) in first_mates.iter() {
+            for (second_index, second_record) in second_mates.iter() {
+                if BAMQueryRecordReader::records_are_valid_pair(first_record, second_record) {
+                    let (record_a, record_b) = if first_index <= second_index {
+                        (*first_record, *second_record)
+                    } else {
+                        (*second_record, *first_record)
+                    };
+                    let mut first_vec: Vec<Record> = vec![record_a.to_owned()];
+                    let mut second_vec: Vec<Record> = vec![record_b.to_owned()];
+                    self.add_matching_supplementary_records(record_a, &mut first_vec, &primary_of_supp, &mut supp_assigned);
+                    self.add_matching_supplementary_records(record_b, &mut second_vec, &primary_of_supp, &mut supp_assigned);
+                    record_groups.push(BAMQueryRecord {
+                        is_paired: true,
+                        first: first_vec,
+                        second: second_vec,
+                    });
                 }
-                record_groups.push(BAMQueryRecord {
-                    is_paired: false,
-                    first: first_vec,
-                    second: second_vec,
-                });
-                i += 1;
-            } else if self.record_list[i].is_paired() && self.record_list.len() % 2 == 0 {
-                first_vec.push(self.record_list[i].to_owned());
-                second_vec.push(self.record_list[i + 1].to_owned());
-                // search for possible matching of a supplementary alignment with the alignment in first_vec or second_vec
-                for j in 0..supp_assigned.len() {
-                    if !supp_assigned[j] {
-                        if BAMQueryRecordReader::records_equal(&self.record_list[i], &primary_of_supp[j]) {
-                            first_vec.push(self.supp_list[j].to_owned());
-                            supp_assigned[j] = true;
-                        } else if BAMQueryRecordReader::records_equal(&self.record_list[i + 1], &primary_of_supp[j]) {
-                            second_vec.push(self.supp_list[j].to_owned());
-                            supp_assigned[j] = true;
-                        }
-                    }
-                }
-                record_groups.push(BAMQueryRecord {
-                    is_paired: true,
-                    first: first_vec,
-                    second: second_vec,
-                });
-                i += 2;
-            } else {
-                return Err(self.last_qname.to_string());
             }
         }
-        Ok(record_groups)
-    }
 
-    fn records_equal(a: &Record, b: &Record) -> bool {
-        a.tid() == b.tid() && a.pos() == b.pos() && a.is_reverse() == b.is_reverse() && a.cigar() == b.cigar()
-    }
+        if record_groups.is_empty() && self.record_list.iter().any(|record| record.is_paired()) {
+            log::warn!("Skipping query with no valid paired-end records: {}", self.last_qname);
+        }
 
+        record_groups
+    }
 
     /// Groups the alignment records into query records based on their alignment type and matching supplementary alignments, while also handling skipped queries.
     ///
@@ -320,68 +387,7 @@ impl BAMQueryRecordReader {
     /// ```
 
     fn group_records_skip(&self) -> Vec<BAMQueryRecord> {
-        let mut record_groups: Vec<BAMQueryRecord> = Vec::new();
-        // find primary alignment of each supplementary alignment
-        let mut primary_of_supp: Vec<Record> = Vec::new();
-        for supp in self.supp_list.iter() {
-            if let Ok(Aux::String(sa_tag)) = supp.aux(b"SA") {
-                primary_of_supp.push(self.get_primary_record_of_sa_tag(sa_tag))
-            } else {
-                panic!(
-                    "Error reading SA tag for query {}",
-                    String::from_utf8(supp.qname().to_vec()).expect("cannot find the qname!")
-                );
-            }
-        }
-        // Initialize a boolean vector keep track if supplementary alignment has been assigned to a primary alignment
-        let mut supp_assigned: Vec<bool> = vec![false; self.supp_list.len()];
-        let mut i = 0;
-        while i < self.record_list.len() {
-            let mut first_vec: Vec<Record> = vec![];
-            let mut second_vec: Vec<Record> = vec![];
-            if !self.record_list[i].is_paired() {
-                first_vec.push(self.record_list[i].to_owned());
-                // Search for possible matching of a supplementary alignment with the alignment in first_vec.
-                for j in 0..supp_assigned.len() {
-                    if !supp_assigned[j] && BAMQueryRecordReader::records_equal(&self.record_list[i], &primary_of_supp[j]) {
-                        first_vec.push(self.supp_list[j].to_owned());
-                        supp_assigned[j] = true;
-                    }
-                }
-                record_groups.push(BAMQueryRecord {
-                    is_paired: false,
-                    first: first_vec,
-                    second: second_vec,
-                });
-                i += 1;
-            } else if self.record_list[i].is_paired() && self.record_list.len() % 2 == 0 {
-                first_vec.push(self.record_list[i].to_owned());
-                second_vec.push(self.record_list[i + 1].to_owned());
-
-                // search for possible matching of a supplementary alignment with the alignment in first_vec or second_vec
-                for j in 0..supp_assigned.len() {
-                    if !supp_assigned[j] {
-                        if BAMQueryRecordReader::records_equal(&self.record_list[i], &primary_of_supp[j]) {
-                            first_vec.push(self.supp_list[j].to_owned());
-                            supp_assigned[j] = true;
-                        } else if BAMQueryRecordReader::records_equal(&self.record_list[i + 1], &primary_of_supp[j]) {
-                            second_vec.push(self.supp_list[j].to_owned());
-                            supp_assigned[j] = true;
-                        }
-                    }
-                }
-                record_groups.push(BAMQueryRecord {
-                    is_paired: true,
-                    first: first_vec,
-                    second: second_vec,
-                });
-                i += 2;
-            } else {
-                log::warn!("Skipping query: {}", self.last_qname);
-                break;
-            }
-        }
-        record_groups
+        self.group_records_by_flags()
     }
 
     /// Retrieves the next set of query records from the BAM reader and handle the retrieval and grouping of BAM records based on their query names.
